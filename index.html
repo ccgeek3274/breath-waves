@@ -118,19 +118,58 @@
     flex: 0 0 auto;
     padding: 8px 4px 14px;
   }
+  /* ---- Osa průběhu = posuvník (lze přetáhnout na libovolný čas) ---- */
+  .track {
+    padding: 12px 0 4px;        /* pohodlná dotyková plocha kolem tenké osy */
+    cursor: pointer;
+    touch-action: none;         /* tažení nesmí scrollovat stránku */
+  }
   .progress {
+    position: relative;
     height: 6px;
     border-radius: 6px;
     background: rgba(255,255,255,0.08);
-    overflow: hidden;
   }
-  .progress > span {
+  .progress > .fill {
     display: block;
     height: 100%;
     width: calc(var(--progress) * 100%);
     background: linear-gradient(90deg, var(--accent2), var(--accent));
     border-radius: 6px;
     transition: width 0.1s linear;
+  }
+  /* rysky konce zahřívání a konce aktivní fáze */
+  .progress > .mark {
+    position: absolute;
+    top: -3px; bottom: -3px;
+    width: 2px; margin-left: -1px;
+    border-radius: 2px;
+    background: rgba(255,255,255,0.30);
+  }
+  .progress > .mark[hidden] { display: none; }
+  .thumb {
+    position: absolute;
+    top: 50%;
+    left: calc(var(--progress) * 100%);
+    width: 16px; height: 16px;
+    margin: -8px 0 0 -8px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 4px rgba(87,208,200,0.18);
+    transition: left 0.1s linear, transform 0.12s ease;
+  }
+  .track.dragging .fill,
+  .track.dragging .thumb { transition: none; }
+  .track.dragging .thumb { transform: scale(1.35); }
+  .track:focus-visible { outline: none; }
+  .track:focus-visible .thumb { box-shadow: 0 0 0 6px rgba(87,208,200,0.32); }
+
+  .times {
+    display: flex; justify-content: space-between;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
   .status {
     margin-top: 10px;
@@ -263,7 +302,19 @@
 
   <!-- Střední část -->
   <div class="info">
-    <div class="progress"><span></span></div>
+    <div class="track" id="track" role="slider" tabindex="0" aria-label="Průběh cvičení"
+         aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div class="progress" id="progressBar">
+        <span class="fill"></span>
+        <i class="mark" id="markWarm" hidden></i>
+        <i class="mark" id="markActive" hidden></i>
+        <b class="thumb"></b>
+      </div>
+    </div>
+    <div class="times">
+      <span id="timeNow">0:00</span>
+      <span id="timeLeft">−0:00</span>
+    </div>
     <div class="status" id="status">Nastav parametry a stiskni Start</div>
   </div>
 
@@ -339,6 +390,12 @@
     phaseLabel: document.getElementById("phaseLabel"),
     phaseCount: document.getElementById("phaseCount"),
     status: document.getElementById("status"),
+    track: document.getElementById("track"),
+    progressBar: document.getElementById("progressBar"),
+    markWarm: document.getElementById("markWarm"),
+    markActive: document.getElementById("markActive"),
+    timeNow: document.getElementById("timeNow"),
+    timeLeft: document.getElementById("timeLeft"),
     startBtn: document.getElementById("startBtn"),
     resumeBtn: document.getElementById("resumeBtn"),
     stopBtn: document.getElementById("stopBtn"),
@@ -460,10 +517,14 @@
   // ---------- Běh cvičení ----------
   let state = STATE.IDLE;
   let rafId = null;
-  let startTime = 0;       // ms, performance.now při startu
+  // Čas cvičení není odvozený od hodin, ale akumulovaný ze snímků – roste tedy jen
+  // tehdy, když se opravdu animuje. Když je appka v pozadí (rAF stojí), cvičení
+  // stojí s ní a nepřijdeš o nadechnutí. Zároveň je díky tomu posun v čase triviální.
+  let elapsed = 0;         // s, uplynulý čas cvičení
   let breathPhase = 0;     // 0..1 pozice v rámci aktuální vlny
   let lastFrame = 0;
-  let pauseStart = 0;      // ms, performance.now při pozastavení
+  let dragging = false;    // uživatel právě táhne za osu průběhu
+  const MAX_DT = 0.25;     // s – delší mezera mezi snímky = byli jsme pryč, nepočítá se
 
   function totalDuration() { return cfg.warm + cfg.active * 60 + cfg.hold * 60; }
   function isRunning() {
@@ -473,16 +534,34 @@
   function setExpansion(x) { root.style.setProperty("--circle-scale", x.toFixed(4)); }
   function setProgress(p) { root.style.setProperty("--progress", p.toFixed(4)); }
 
+  // Název fáze pro daný čas cvičení.
+  function phaseNameAt(el) {
+    const activeEnd = cfg.warm + cfg.active * 60;
+    return el < cfg.warm ? "Zahřívání" : el < activeEnd ? "Aktivní fáze" : "Držák";
+  }
+
+  // Osa průběhu + časy pod ní.
+  function renderProgress(el) {
+    const total = totalDuration();
+    const p = total > 0 ? Math.max(0, Math.min(1, el / total)) : 0;
+    setProgress(p);
+    els.timeNow.textContent = fmtMMSS(el);
+    els.timeLeft.textContent = "−" + fmtMMSS(Math.max(0, total - el));
+    els.track.setAttribute("aria-valuenow", Math.round(p * 100));
+    els.track.setAttribute("aria-valuetext", fmtMMSS(el) + " z " + fmtMMSS(total));
+  }
+
   function frame(now) {
     if (!isRunning()) return;
 
-    const dt = Math.min(0.1, (now - lastFrame) / 1000); // s; cap proti skokům
+    const dt = Math.min(MAX_DT, Math.max(0, (now - lastFrame) / 1000));
     lastFrame = now;
-    const elapsed = (now - startTime) / 1000;
     const total = totalDuration();
+    if (!dragging) elapsed = Math.min(total, elapsed + dt);
 
-    // Konec cvičení
-    if (elapsed >= total) { finish(); return; }
+    // Čas vypršel – ale cvičení neusekneme uprostřed dechu, necháme doběhnout
+    // rozdechaný cyklus a skončíme až na konci výdechu.
+    const finishing = elapsed >= total;
 
     // Přepnutí fází: WARMUP -> ACTIVE -> HOLD
     const activeEnd = cfg.warm + cfg.active * 60;
@@ -495,7 +574,10 @@
 
     // Posun fáze rychlostí odpovídající aktuální délce vlny.
     breathPhase += dt / T;
-    if (breathPhase >= 1) breathPhase -= 1;
+    if (breathPhase >= 1) {
+      if (finishing) { finish(); return; }   // konec přesně na konci výdechu
+      breathPhase -= 1;
+    }
 
     let inhaling, segProgress, expansion;
     if (breathPhase < inhaleFrac) {
@@ -512,8 +594,8 @@
     const audioMuted = Math.abs(breathPhase - inhaleFrac) * T < PAUSE_DUR / 2;
 
     setExpansion(expansion);
-    setProgress(elapsed / total);
-    updateAudio(expansion, true, audioMuted);
+    renderProgress(elapsed);
+    updateAudio(expansion, true, audioMuted || dragging);
 
     // Texty
     const inhaleLen = T * inhaleFrac;
@@ -521,12 +603,10 @@
     els.phaseLabel.textContent = inhaling ? "Nádech" : "Výdech";
     els.phaseCount.textContent = T.toFixed(1) + " s";   // aktuální délka vlny
 
-    const phaseName = state === STATE.WARMUP ? "Zahřívání"
-                    : state === STATE.HOLD ? "Držák" : "Aktivní fáze";
-    els.status.textContent =
-      phaseName + " · dech " + T.toFixed(1) + " s (" +
-      inhaleLen.toFixed(1) + "s / " + exhaleLen.toFixed(1) + "s) · zbývá " +
-      fmtMMSS(total - elapsed);
+    els.status.textContent = finishing
+      ? "Čas vypršel · dokončujeme poslední dech"
+      : phaseNameAt(elapsed) + " · dech " + T.toFixed(1) + " s (" +
+        inhaleLen.toFixed(1) + "s / " + exhaleLen.toFixed(1) + "s)";
 
     rafId = requestAnimationFrame(frame);
   }
@@ -534,10 +614,12 @@
   function start() {
     loadFromInputs();
     saveCfg();
-    state = cfg.warm > 0 ? STATE.WARMUP : STATE.ACTIVE;
+    // Po dokončení začínáme znovu od nuly; pokud si uživatel osou předvolil čas, jedeme odtud.
+    if (elapsed >= totalDuration()) elapsed = 0;
+    state = elapsed < cfg.warm ? STATE.WARMUP : STATE.ACTIVE;
     breathPhase = 0;
-    startTime = performance.now();
-    lastFrame = startTime;
+    lastFrame = performance.now();
+    updateTrackMarks();
     startAudio();
     requestWakeLock();
     updateButtons();
@@ -550,18 +632,15 @@
     if (!isRunning()) return;
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
-    pauseStart = performance.now();
     state = STATE.PAUSED;
     if (audioCtx) audioCtx.suspend();
     releaseWakeLock();
     updateButtons();
-    els.phaseLabel.textContent = "Pauza";
-    els.status.textContent = "Pozastaveno · stiskni Pokračovat";
+    renderStatic();
   }
 
   function resume() {
     if (state !== STATE.PAUSED) return;
-    startTime += performance.now() - pauseStart;  // posun startu o dobu pauzy
     lastFrame = performance.now();
     state = STATE.ACTIVE;                          // přesný stav dopočítá frame()
     if (audioCtx) audioCtx.resume();
@@ -576,22 +655,64 @@
     stopAudio();
     releaseWakeLock();
     state = finished ? STATE.FINISHED : STATE.IDLE;
+    elapsed = finished ? totalDuration() : 0;
     updateButtons();
     setInputsDisabled(false);
     setExpansion(0);
-    els.phaseCount.textContent = "";
-    if (finished) {
-      els.phaseLabel.textContent = "Hotovo";
-      els.status.textContent = "Cvičení dokončeno 🌿";
-      setProgress(1);
-    } else {
-      els.phaseLabel.textContent = "Připraveno";
-      els.status.textContent = "Nastav parametry a stiskni Start";
-      setProgress(0);
-    }
+    renderStatic();
   }
 
   function finish() { stop(true); }
+
+  // Vykreslení mimo běh: pauza, klid, náhled při posouvání osou.
+  function renderStatic() {
+    renderProgress(elapsed);
+    const total = totalDuration();
+    const T = currentWaveLen(elapsed);
+    const wave = " · dech " + T.toFixed(1) + " s";
+
+    if (state === STATE.PAUSED) {
+      els.phaseLabel.textContent = "Pauza";
+      els.phaseCount.textContent = T.toFixed(1) + " s";
+      els.status.textContent = "Pozastaveno v " + fmtMMSS(elapsed) + " · " + phaseNameAt(elapsed) + wave;
+    } else if (state === STATE.FINISHED) {
+      els.phaseLabel.textContent = "Hotovo";
+      els.phaseCount.textContent = "";
+      els.status.textContent = "Cvičení dokončeno 🌿";
+    } else if (elapsed > 0 && elapsed < total) {
+      els.phaseLabel.textContent = "Připraveno";
+      els.phaseCount.textContent = T.toFixed(1) + " s";
+      els.status.textContent = "Start od " + fmtMMSS(elapsed) + " · " + phaseNameAt(elapsed) + wave;
+    } else {
+      els.phaseLabel.textContent = "Připraveno";
+      els.phaseCount.textContent = "";
+      els.status.textContent = "Nastav parametry a stiskni Start";
+    }
+  }
+
+  // ---------- Posouvání v čase (osa průběhu jako posuvník) ----------
+  function seekTo(sec) {
+    elapsed = Math.max(0, Math.min(totalDuration(), sec));
+    if (isRunning()) renderProgress(elapsed);   // zbytek dokreslí nejbližší snímek
+    else renderStatic();
+  }
+
+  function timeAtPointer(clientX) {
+    const r = els.progressBar.getBoundingClientRect();
+    const p = r.width > 0 ? (clientX - r.left) / r.width : 0;
+    return Math.max(0, Math.min(1, p)) * totalDuration();
+  }
+
+  function updateTrackMarks() {
+    const total = totalDuration();
+    const setMark = (el, sec) => {
+      const p = total > 0 ? sec / total : 0;
+      el.hidden = !(p > 0.005 && p < 0.995);
+      el.style.left = (p * 100).toFixed(2) + "%";
+    };
+    setMark(els.markWarm, cfg.warm);                        // konec zahřívání
+    setMark(els.markActive, cfg.warm + cfg.active * 60);    // konec aktivní fáze
+  }
 
   // Zobrazí správnou sadu tlačítek podle stavu:
   //   IDLE/FINISHED → [Start]   běh → [Pauza]   pauza → [Pokračovat] [Stop]
@@ -667,6 +788,11 @@
       refreshLabels();
       loadFromInputs();
       saveCfg();
+      // Změna délek posouvá i osu – předvolený čas se musí vejít do nového celku.
+      if (state === STATE.FINISHED) elapsed = totalDuration();
+      elapsed = Math.min(elapsed, totalDuration());
+      updateTrackMarks();
+      renderStatic();
     });
   });
   els.soundOn.addEventListener("change", () => { loadFromInputs(); saveCfg(); });
@@ -674,6 +800,43 @@
   els.resumeBtn.addEventListener("click", resume);
   els.stopBtn.addEventListener("click", () => stop(false));
   els.gearBtn.addEventListener("click", toggleConfig);
+
+  // Osa průběhu: tažení i klepnutí kamkoliv skočí na daný čas.
+  els.track.addEventListener("pointerdown", (e) => {
+    if (state === STATE.FINISHED) state = STATE.IDLE;   // posunutím zpět lze spustit znovu
+    dragging = true;
+    els.track.classList.add("dragging");
+    try { els.track.setPointerCapture(e.pointerId); } catch (err) {}
+    seekTo(timeAtPointer(e.clientX));
+    e.preventDefault();
+  });
+  els.track.addEventListener("pointermove", (e) => {
+    if (dragging) seekTo(timeAtPointer(e.clientX));
+  });
+  function endDrag() {
+    if (!dragging) return;
+    dragging = false;
+    els.track.classList.remove("dragging");
+    // Dotažení až na konec = ukončit hned, bez dodechávání posledního cyklu.
+    if (isRunning() && elapsed >= totalDuration()) finish();
+    else if (!isRunning()) renderStatic();
+  }
+  els.track.addEventListener("pointerup", endDrag);
+  els.track.addEventListener("pointercancel", endDrag);
+
+  // Klávesnice (desktop): šipky ±10 s, se Shiftem ±1 min.
+  els.track.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 60 : 10;
+    const k = e.key;
+    if (k === "ArrowLeft" || k === "ArrowDown") seekTo(elapsed - step);
+    else if (k === "ArrowRight" || k === "ArrowUp") seekTo(elapsed + step);
+    else if (k === "Home") seekTo(0);
+    else if (k === "End") seekTo(totalDuration());
+    else return;
+    e.preventDefault();
+    if (state === STATE.FINISHED && elapsed < totalDuration()) { state = STATE.IDLE; renderStatic(); }
+    else if (isRunning() && elapsed >= totalDuration()) finish();   // stejně jako dotažení na konec
+  });
 
   // ---------- Screen Wake Lock (zabránit usnutí displeje) ----------
   let wakeLock = null;
@@ -694,6 +857,7 @@
   // ale jen pokud cvičení stále běží.
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && isRunning()) {
+      lastFrame = performance.now();   // čas strávený v pozadí se do cvičení nezapočítá
       requestWakeLock();
     }
   });
@@ -747,7 +911,10 @@
   // ---------- Init ----------
   loadCfg();
   applyCfgToInputs();
+  loadFromInputs();      // hodnoty mohly být posuvníky zaokrouhleny na krok
   setExpansion(0);
+  updateTrackMarks();
+  renderStatic();
   setupPWA();
 })();
 </script>
