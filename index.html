@@ -431,6 +431,28 @@
     try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (e) {}
   }
 
+  // Pozice běžícího cvičení – kdyby iOS appku během cvičení shodil a načetl znovu,
+  // osa se po startu vrátí tam, kde dech skončil, a stačí dát Start.
+  const LS_RUN = "breath-wave-run-v1";
+  const RESTORE_WINDOW = 10 * 60 * 1000;   // ms – starší záznam už se neobnovuje
+  let lastRunSave = 0;
+  function saveRun(force) {
+    const now = Date.now();
+    if (!force && now - lastRunSave < 2000) return;
+    lastRunSave = now;
+    try { localStorage.setItem(LS_RUN, JSON.stringify({ elapsed, at: now })); } catch (e) {}
+  }
+  function clearRun() {
+    try { localStorage.removeItem(LS_RUN); } catch (e) {}
+  }
+  function loadRun() {
+    try {
+      const r = JSON.parse(localStorage.getItem(LS_RUN) || "null");
+      if (r && Date.now() - r.at < RESTORE_WINDOW && r.elapsed > 0) return r.elapsed;
+    } catch (e) {}
+    return 0;
+  }
+
   // ---------- Pomocné výpočty ----------
   // Easing pro dýchání: hladké zrychlení a zpomalení na obou koncích.
   const easeInOut = (p) => (1 - Math.cos(Math.PI * Math.max(0, Math.min(1, p)))) / 2;
@@ -501,17 +523,29 @@
     audioCtx = osc = gain = lp = null;
   }
 
+  // Plynulý posun parametru k cíli bez hromadění automatizace. Volá se každý snímek;
+  // prosté setTargetAtTime by v časové ose parametru nechalo za 10 minut desítky
+  // tisíc událostí – WebKit je nezahazuje, audio vlákno se zadusí a iOS proces
+  // aplikace shodí (zvuk se utne a appka se načte znovu od nuly). Tady se osa
+  // pokaždé vyčistí, takže v ní jsou vždy jen dvě události.
+  function glide(param, target, t, tc) {
+    const cur = param.value;
+    param.cancelScheduledValues(0);
+    param.setValueAtTime(cur, t);
+    param.setTargetAtTime(target, t, tc);
+  }
+
   // expansion 0..1, running bool, muted bool (kratičká pauza na přechodu) — řídí frekvenci i hlasitost
   function updateAudio(expansion, running, muted) {
     if (!audioCtx) return;
     const t = audioCtx.currentTime;
     const freq = BASE_FREQ + (PEAK_FREQ - BASE_FREQ) * expansion;
-    osc.frequency.setTargetAtTime(freq, t, 0.02);
+    glide(osc.frequency, freq, t, 0.02);
     // Jemný fade na krajích dechu (u dna expanze ztlumit), ať to "neklikne".
     const env = Math.min(1, easeInOut(Math.min(expansion * 3, 1)) + 0.15);
     const target = (running && !muted) ? MAX_GAIN * env : 0;
     // Při ztišení rychlejší pokles, ať je pauza slyšet; jinak hladký náběh.
-    gain.gain.setTargetAtTime(target, t, muted ? 0.015 : 0.04);
+    glide(gain.gain, target, t, muted ? 0.015 : 0.04);
   }
 
   // ---------- Běh cvičení ----------
@@ -608,6 +642,7 @@
       : phaseNameAt(elapsed) + " · dech " + T.toFixed(1) + " s (" +
         inhaleLen.toFixed(1) + "s / " + exhaleLen.toFixed(1) + "s)";
 
+    saveRun(false);
     rafId = requestAnimationFrame(frame);
   }
 
@@ -633,6 +668,7 @@
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
     state = STATE.PAUSED;
+    saveRun(true);
     if (audioCtx) audioCtx.suspend();
     releaseWakeLock();
     updateButtons();
@@ -656,6 +692,7 @@
     releaseWakeLock();
     state = finished ? STATE.FINISHED : STATE.IDLE;
     elapsed = finished ? totalDuration() : 0;
+    clearRun();
     updateButtons();
     setInputsDisabled(false);
     setExpansion(0);
@@ -914,6 +951,8 @@
   loadFromInputs();      // hodnoty mohly být posuvníky zaokrouhleny na krok
   setExpansion(0);
   updateTrackMarks();
+  elapsed = Math.min(loadRun(), totalDuration());   // přerušené cvičení → osa na místě přerušení
+  clearRun();
   renderStatic();
   setupPWA();
 })();
